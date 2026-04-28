@@ -1,15 +1,22 @@
 /*-------------------------------------------------------------------------
  *
  * index_advisor.c
- *	  Heuristic scoring engine for index candidates.
+ *	  Online index advisor based on the Ski Rental Problem.
  *
- * On each advisor pass the BGW drains the ring buffer, aggregates
- * per-(relid, attnum, usage_type) counters, scores each candidate with
+ * Instead of a static score threshold, each candidate (relid, attnum)
+ * accumulates "rent" -- the plan cost paid on every query execution that
+ * would have benefited from the index.  When the cumulative rent reaches
+ * C_buy (the estimated one-time cost to build the index), the advisor
+ * issues CREATE INDEX.
  *
- *   score = (exec_freq * cost_reduction_est) / (write_penalty * storage_est)
+ * Ski Rental mapping:
+ *   C_rent  = plan_cost of each captured query (PlannedStmt->planTree->total_cost)
+ *   C_buy   = estimated index build cost from pg_class.reltuples / relpages
+ *   Trigger = SUM(C_rent) >= C_buy  =>  CREATE INDEX
  *
- * and creates indexes whose score exceeds autoindex.min_score, subject
- * to per-table caps and duplicate checks.
+ * State persists across advisor passes (no reset between calls).
+ * An eviction pass removes entries not seen within workload_window_days
+ * to prevent unbounded memory growth.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -26,6 +33,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_statistic.h"
 #include "executor/spi.h"
+#include "optimizer/optimizer.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
@@ -33,11 +41,10 @@
 #include "utils/syscache.h"
 
 /* ----------------------------------------------------------------
- * Aggregation hash table (BGW-local memory)
+ * Persistent aggregation hash table (BGW-local, survives across passes)
  * ----------------------------------------------------------------
  */
 
-/* Usage type for a column */
 typedef enum ColUsageType
 {
 	USAGE_PREDICATE = 'p',
@@ -55,26 +62,20 @@ typedef struct ColStatsKey
 typedef struct ColStatsEntry
 {
 	ColStatsKey key;
-	int64		exec_count;
-	double		total_plan_cost;
-	TimestampTz last_seen;
+	int64		exec_count;		/* total executions seen */
+	double		cumulative_rent; /* SUM(C_rent): total plan cost accumulated */
+	TimestampTz last_seen;		/* for eviction policy */
 } ColStatsEntry;
 
-/*
- * Simple fixed-size hash table for aggregation.
- * Keeps things simple for a course project.
- */
 #define ADVISOR_HASH_SIZE	2048
 #define ADVISOR_HASH_MASK	(ADVISOR_HASH_SIZE - 1)
 
+/*
+ * These statics are BGW-process-local and survive across WaitLatch cycles,
+ * giving us persistent state across advisor passes without shared memory.
+ */
 static ColStatsEntry advisor_hash[ADVISOR_HASH_SIZE];
 static bool advisor_hash_used[ADVISOR_HASH_SIZE];
-
-static void
-advisor_hash_reset(void)
-{
-	memset(advisor_hash_used, 0, sizeof(advisor_hash_used));
-}
 
 static uint32
 advisor_hash_fn(Oid relid, int16 attnum, ColUsageType utype)
@@ -96,7 +97,6 @@ advisor_hash_find_or_create(Oid relid, int16 attnum, ColUsageType utype)
 	{
 		if (!advisor_hash_used[idx])
 		{
-			/* empty slot -- initialize */
 			advisor_hash_used[idx] = true;
 			memset(&advisor_hash[idx], 0, sizeof(ColStatsEntry));
 			advisor_hash[idx].key.relid = relid;
@@ -112,12 +112,71 @@ advisor_hash_find_or_create(Oid relid, int16 attnum, ColUsageType utype)
 		}
 		idx = (idx + 1) & ADVISOR_HASH_MASK;
 		if (idx == start)
-			return NULL;		/* table full -- unlikely */
+			return NULL;		/* table full */
+	}
+}
+
+/*
+ * Evict entries not seen within workload_window_days.
+ * Called at the start of each advisor pass to bound memory usage.
+ */
+static void
+advisor_hash_evict_stale(void)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	int64		max_age = (int64) autoindex_workload_window_days * USECS_PER_DAY;
+	int			i;
+	int			evicted = 0;
+
+	for (i = 0; i < ADVISOR_HASH_SIZE; i++)
+	{
+		if (!advisor_hash_used[i])
+			continue;
+		if (advisor_hash[i].last_seen != 0 &&
+			(now - advisor_hash[i].last_seen) > max_age)
+		{
+			advisor_hash_used[i] = false;
+			memset(&advisor_hash[i], 0, sizeof(ColStatsEntry));
+			evicted++;
+		}
+	}
+
+	if (evicted > 0)
+		ereport(DEBUG1,
+				(errmsg("autoindex advisor: evicted %d stale entries (window=%d days)",
+						evicted, autoindex_workload_window_days)));
+}
+
+/*
+ * Remove a single entry from the hash after its index has been created,
+ * so it cannot re-trigger.
+ */
+static void
+advisor_hash_remove(Oid relid, int16 attnum, ColUsageType utype)
+{
+	uint32		idx = advisor_hash_fn(relid, attnum, utype);
+	uint32		start = idx;
+
+	for (;;)
+	{
+		if (!advisor_hash_used[idx])
+			return;
+		if (advisor_hash[idx].key.relid == relid &&
+			advisor_hash[idx].key.attnum == attnum &&
+			advisor_hash[idx].key.usage_type == utype)
+		{
+			advisor_hash_used[idx] = false;
+			memset(&advisor_hash[idx], 0, sizeof(ColStatsEntry));
+			return;
+		}
+		idx = (idx + 1) & ADVISOR_HASH_MASK;
+		if (idx == start)
+			return;
 	}
 }
 
 /* ----------------------------------------------------------------
- * Drain ring buffer into aggregation table
+ * Drain ring buffer -- accumulates C_rent into persistent hash
  * ----------------------------------------------------------------
  */
 static void
@@ -139,7 +198,7 @@ drain_ring_buffer(void)
 	{
 		WorkloadEntry *e = &ring->entries[head & AUTOINDEX_RING_MASK];
 
-		/* aggregate predicate columns */
+		/* predicate columns: primary candidates for indexing */
 		for (i = 0; i < e->n_pred; i++)
 		{
 			ColStatsEntry *cs = advisor_hash_find_or_create(
@@ -147,25 +206,12 @@ drain_ring_buffer(void)
 			if (cs)
 			{
 				cs->exec_count++;
-				cs->total_plan_cost += e->plan_cost;
+				cs->cumulative_rent += e->plan_cost;
 				cs->last_seen = e->ts;
 			}
 		}
 
-		/* aggregate sort columns */
-		for (i = 0; i < e->n_sort; i++)
-		{
-			ColStatsEntry *cs = advisor_hash_find_or_create(
-				e->sort_relids[i], e->sort_attnums[i], USAGE_SORT);
-			if (cs)
-			{
-				cs->exec_count++;
-				cs->total_plan_cost += e->plan_cost;
-				cs->last_seen = e->ts;
-			}
-		}
-
-		/* aggregate join columns */
+		/* join columns */
 		for (i = 0; i < e->n_join; i++)
 		{
 			ColStatsEntry *cs = advisor_hash_find_or_create(
@@ -173,7 +219,20 @@ drain_ring_buffer(void)
 			if (cs)
 			{
 				cs->exec_count++;
-				cs->total_plan_cost += e->plan_cost;
+				cs->cumulative_rent += e->plan_cost;
+				cs->last_seen = e->ts;
+			}
+		}
+
+		/* sort columns */
+		for (i = 0; i < e->n_sort; i++)
+		{
+			ColStatsEntry *cs = advisor_hash_find_or_create(
+				e->sort_relids[i], e->sort_attnums[i], USAGE_SORT);
+			if (cs)
+			{
+				cs->exec_count++;
+				cs->cumulative_rent += e->plan_cost;
 				cs->last_seen = e->ts;
 			}
 		}
@@ -181,96 +240,87 @@ drain_ring_buffer(void)
 		head++;
 	}
 
-	/* advance the shared head pointer */
 	pg_atomic_write_u64(&ring->head, head);
 }
 
 /* ----------------------------------------------------------------
- * Candidate scoring
+ * C_buy estimation via SPI
  * ----------------------------------------------------------------
  */
 
-typedef struct IndexCandidate
-{
-	Oid			relid;
-	int16		attnum;
-	int64		exec_freq;
-	double		avg_cost;
-	double		score;
-} IndexCandidate;
-
 /*
- * Estimate write penalty for a table using pg_stat_user_tables.
- * Returns writes/sec estimate, minimum 1.0.
+ * Estimate the one-time cost to build a single-column btree index.
+ *
+ * Formula approximates the planner cost model for CREATE INDEX:
+ *   sequential scan of the heap  +  per-tuple CPU work for sorting
+ *
+ *   C_buy = relpages * seq_page_cost
+ *           + reltuples * cpu_operator_cost * ln(reltuples + 1)
+ *
+ * Both terms use the same abstract cost units as the planner, making
+ * the comparison SUM(C_rent) >= C_buy dimensionally consistent.
  */
 static double
-estimate_write_penalty(Oid relid)
+estimate_index_build_cost(Oid relid)
 {
 	int			ret;
-	double		writes = 1.0;
+	double		reltuples = 1.0;
+	double		relpages = 1.0;
+	double		c_buy;
 	StringInfoData query;
 
 	initStringInfo(&query);
 	appendStringInfo(&query,
-					 "SELECT COALESCE(n_tup_ins + n_tup_upd + n_tup_del, 0) "
-					 "FROM pg_stat_user_tables WHERE relid = %u", relid);
+					 "SELECT COALESCE(reltuples, 1), COALESCE(relpages, 1) "
+					 "FROM pg_class WHERE oid = %u",
+					 relid);
 
 	ret = SPI_execute(query.data, true, 1);
 	if (ret == SPI_OK_SELECT && SPI_processed > 0)
 	{
-		char	   *val = SPI_getvalue(SPI_tuptable->vals[0],
+		char	   *v1 = SPI_getvalue(SPI_tuptable->vals[0],
 									  SPI_tuptable->tupdesc, 1);
-		if (val != NULL)
-		{
-			double		total_writes = strtod(val, NULL);
+		char	   *v2 = SPI_getvalue(SPI_tuptable->vals[0],
+									  SPI_tuptable->tupdesc, 2);
 
-			/* normalize: assume stats cover ~300s window */
-			writes = (total_writes / 300.0);
-			if (writes < 1.0)
-				writes = 1.0;
-			pfree(val);
+		if (v1)
+		{
+			reltuples = strtod(v1, NULL);
+			pfree(v1);
+		}
+		if (v2)
+		{
+			relpages = strtod(v2, NULL);
+			pfree(v2);
 		}
 	}
 	pfree(query.data);
-	return writes;
+
+	if (reltuples < 1.0)
+		reltuples = 1.0;
+	if (relpages < 1.0)
+		relpages = 1.0;
+
+	/*
+	 * seq_page_cost and cpu_operator_cost come from optimizer/cost.h.
+	 * Defaults: seq_page_cost=1.0, cpu_operator_cost=0.0025.
+	 * The log factor captures the sort cost for index building.
+	 */
+	c_buy = (relpages * seq_page_cost) +
+		(reltuples * cpu_operator_cost * log(reltuples + 1.0));
+
+	/* Floor so tiny tables still require a meaningful number of queries. */
+	if (c_buy < 100.0)
+		c_buy = 100.0;
+
+	return c_buy;
 }
 
-/*
- * Estimate storage for a hypothetical single-column btree index.
- * Returns size in bytes, minimum 8192.
+/* ----------------------------------------------------------------
+ * Safety-check helpers (unchanged from original)
+ * ----------------------------------------------------------------
  */
-static double
-estimate_storage(Oid relid)
-{
-	int			ret;
-	double		storage = 8192.0;
-	StringInfoData query;
 
-	initStringInfo(&query);
-	appendStringInfo(&query,
-					 "SELECT COALESCE(reltuples * 32 * 1.3, 8192) "
-					 "FROM pg_class WHERE oid = %u", relid);
-
-	ret = SPI_execute(query.data, true, 1);
-	if (ret == SPI_OK_SELECT && SPI_processed > 0)
-	{
-		char	   *val = SPI_getvalue(SPI_tuptable->vals[0],
-									  SPI_tuptable->tupdesc, 1);
-		if (val != NULL)
-		{
-			storage = strtod(val, NULL);
-			if (storage < 8192.0)
-				storage = 8192.0;
-			pfree(val);
-		}
-	}
-	pfree(query.data);
-	return storage;
-}
-
-/*
- * Check if an index already exists on (relid, attnum).
- */
 static bool
 index_already_exists(Oid relid, int16 attnum)
 {
@@ -300,10 +350,6 @@ index_already_exists(Oid relid, int16 attnum)
 	return exists;
 }
 
-/*
- * Count how many auto-created indexes exist on a table.
- * We identify auto-created indexes by naming convention: "autoindex_%".
- */
 static int
 count_auto_indexes(Oid relid)
 {
@@ -323,7 +369,8 @@ count_auto_indexes(Oid relid)
 	if (ret == SPI_OK_SELECT && SPI_processed > 0)
 	{
 		char	   *val = SPI_getvalue(SPI_tuptable->vals[0],
-									  SPI_tuptable->tupdesc, 1);
+									   SPI_tuptable->tupdesc, 1);
+
 		if (val != NULL)
 		{
 			count = atoi(val);
@@ -334,27 +381,18 @@ count_auto_indexes(Oid relid)
 	return count;
 }
 
-/*
- * Get the column name for (relid, attnum).
- */
 static char *
 get_column_name(Oid relid, int16 attnum)
 {
 	return get_attname(relid, attnum, false);
 }
 
-/*
- * Get the table name for relid.
- */
 static char *
 get_table_name(Oid relid)
 {
 	return get_rel_name(relid);
 }
 
-/*
- * Create an index on (relid, attnum) using SPI.
- */
 static void
 create_index_for_candidate(Oid relid, int16 attnum)
 {
@@ -395,6 +433,20 @@ create_index_for_candidate(Oid relid, int16 attnum)
 }
 
 /* ----------------------------------------------------------------
+ * Candidate struct for sorting before cap enforcement
+ * ----------------------------------------------------------------
+ */
+typedef struct IndexCandidate
+{
+	Oid			relid;
+	int16		attnum;
+	ColUsageType usage_type;
+	int64		exec_count;
+	double		cumulative_rent;
+	double		c_buy;
+} IndexCandidate;
+
+/* ----------------------------------------------------------------
  * Main advisor entry point
  * ----------------------------------------------------------------
  */
@@ -405,118 +457,125 @@ autoindex_run_advisor(void)
 	int			n_candidates = 0;
 	int			i;
 
-	/* reset aggregation */
-	advisor_hash_reset();
+	/*
+	 * Evict stale entries before draining so old costs don't accumulate
+	 * indefinitely for queries that have stopped running.
+	 */
+	advisor_hash_evict_stale();
 
-	/* drain ring buffer into aggregation hash */
+	/*
+	 * Drain the ring buffer, adding each entry's plan_cost to the
+	 * cumulative_rent of its predicate/join/sort columns.
+	 * State persists across advisor passes -- no reset here.
+	 */
 	drain_ring_buffer();
 
-	/* if nothing was captured, skip */
+	/* log ring buffer stats */
+	if (AutoIndexShmem)
 	{
-		bool		any_used = false;
-		int			total_entries = 0;
+		uint64		written = pg_atomic_read_u64(&AutoIndexShmem->total_written);
+		uint64		dropped = pg_atomic_read_u64(&AutoIndexShmem->total_dropped);
+		int			n_tracked = 0;
 
 		for (i = 0; i < ADVISOR_HASH_SIZE; i++)
-		{
+			if (advisor_hash_used[i])
+				n_tracked++;
+
+		ereport(DEBUG1,
+				(errmsg("autoindex advisor: ring written=%llu dropped=%llu tracked=%d",
+						(unsigned long long) written,
+						(unsigned long long) dropped,
+						n_tracked)));
+	}
+
+	/* check if there's anything to evaluate */
+	{
+		bool		any = false;
+
+		for (i = 0; i < ADVISOR_HASH_SIZE; i++)
 			if (advisor_hash_used[i])
 			{
-				any_used = true;
-				total_entries++;
+				any = true;
+				break;
 			}
-		}
-
-		if (AutoIndexShmem)
-		{
-			uint64		written = pg_atomic_read_u64(&AutoIndexShmem->total_written);
-			uint64		dropped = pg_atomic_read_u64(&AutoIndexShmem->total_dropped);
-
-			ereport(DEBUG1,
-					(errmsg("autoindex advisor: ring buffer stats: written=%llu dropped=%llu, aggregated %d unique column entries",
-							(unsigned long long) written,
-							(unsigned long long) dropped,
-							total_entries)));
-		}
-
-		if (!any_used)
+		if (!any)
 			return;
 	}
 
-	/* connect to SPI */
 	if (SPI_connect() != SPI_OK_CONNECT)
 	{
 		ereport(WARNING, (errmsg("autoindex advisor: SPI_connect failed")));
 		return;
 	}
 
-	/* build candidate list from aggregation hash (predicate columns only) */
+	/*
+	 * Ski Rental evaluation loop.
+	 *
+	 * For each tracked column, compute C_buy (the one-time index build
+	 * cost).  If cumulative_rent >= C_buy and the minimum frequency guard
+	 * is satisfied, this column is a candidate for index creation.
+	 */
 	for (i = 0; i < ADVISOR_HASH_SIZE; i++)
 	{
 		ColStatsEntry *cs;
-		double		write_pen;
-		double		storage;
-		double		score;
+		double		c_buy;
 
 		if (!advisor_hash_used[i])
 			continue;
 
 		cs = &advisor_hash[i];
 
-		/* only score predicate and join columns for index creation */
+		/* only predicate and join columns benefit from btree indexes */
 		if (cs->key.usage_type != USAGE_PREDICATE &&
 			cs->key.usage_type != USAGE_JOIN)
 			continue;
 
-		/* skip if below minimum frequency */
-		if (cs->exec_count < autoindex_min_exec_freq)
-			continue;
-
-		/* skip invalid attnums */
+		/* skip invalid attnums (whole-row references) */
 		if (cs->key.attnum <= 0)
 			continue;
 
-		/* compute score */
-		write_pen = estimate_write_penalty(cs->key.relid);
-		storage = estimate_storage(cs->key.relid);
-
-		/*
-		 * cost_reduction_estimate: use average plan cost as a proxy.
-		 * Real implementation would call cost_index() with a hypothetical
-		 * IndexOptInfo -- we simplify for the MVP.
-		 */
+		/* minimum frequency guard: avoid acting on outlier single queries */
+		if (cs->exec_count < autoindex_min_exec_freq)
 		{
-			double		avg_cost = cs->total_plan_cost / (double) cs->exec_count;
-
-			score = ((double) cs->exec_count * avg_cost) /
-				(write_pen * (storage / 8192.0));
+			ereport(DEBUG1,
+					(errmsg("autoindex advisor: relid=%u attnum=%d exec_count=%lld < min_exec_freq=%d, skipping",
+							cs->key.relid, cs->key.attnum,
+							(long long) cs->exec_count,
+							autoindex_min_exec_freq)));
+			continue;
 		}
 
+		c_buy = estimate_index_build_cost(cs->key.relid);
+
 		ereport(DEBUG1,
-				(errmsg("autoindex advisor: candidate relid=%u attnum=%d exec_count=%lld avg_cost=%.2f write_pen=%.2f storage=%.2f score=%.2f (min=%.2f)",
+				(errmsg("autoindex advisor: ski-rental relid=%u attnum=%d "
+						"exec_count=%lld cumulative_rent=%.2f c_buy=%.2f (%s)",
 						cs->key.relid, cs->key.attnum,
 						(long long) cs->exec_count,
-						cs->total_plan_cost / (double) cs->exec_count,
-						write_pen, storage, score,
-						autoindex_min_score)));
+						cs->cumulative_rent, c_buy,
+						cs->cumulative_rent >= c_buy ? "TRIGGER" : "renting")));
 
-		if (score >= autoindex_min_score)
+		if (cs->cumulative_rent >= c_buy)
 		{
 			candidates[n_candidates].relid = cs->key.relid;
 			candidates[n_candidates].attnum = cs->key.attnum;
-			candidates[n_candidates].exec_freq = cs->exec_count;
-			candidates[n_candidates].avg_cost = cs->total_plan_cost / cs->exec_count;
-			candidates[n_candidates].score = score;
+			candidates[n_candidates].usage_type = cs->key.usage_type;
+			candidates[n_candidates].exec_count = cs->exec_count;
+			candidates[n_candidates].cumulative_rent = cs->cumulative_rent;
+			candidates[n_candidates].c_buy = c_buy;
 			n_candidates++;
 		}
 	}
 
-	/* sort candidates by score descending (simple bubble sort) */
+	/* sort by cumulative_rent descending so the highest-value indexes are
+	 * created first when per-table caps are tight */
 	for (i = 0; i < n_candidates - 1; i++)
 	{
 		int			j;
 
 		for (j = i + 1; j < n_candidates; j++)
 		{
-			if (candidates[j].score > candidates[i].score)
+			if (candidates[j].cumulative_rent > candidates[i].cumulative_rent)
 			{
 				IndexCandidate tmp = candidates[i];
 
@@ -526,31 +585,44 @@ autoindex_run_advisor(void)
 		}
 	}
 
-	/* create indexes for top candidates */
+	/* create indexes and remove triggered entries from the tracking table */
 	for (i = 0; i < n_candidates; i++)
 	{
 		IndexCandidate *c = &candidates[i];
 
-		/* check per-table cap */
+		ereport(LOG,
+				(errmsg("autoindex advisor: ski-rental triggered relid=%u attnum=%d "
+						"cumulative_rent=%.2f >= c_buy=%.2f (exec_count=%lld)",
+						c->relid, c->attnum,
+						c->cumulative_rent, c->c_buy,
+						(long long) c->exec_count)));
+
 		if (count_auto_indexes(c->relid) >= autoindex_max_indexes_per_table)
 		{
 			ereport(DEBUG1,
-					(errmsg("autoindex: skipping index on relid=%u attnum=%d -- per-table cap reached",
+					(errmsg("autoindex: skipping relid=%u attnum=%d -- per-table cap reached",
 							c->relid, c->attnum)));
 			continue;
 		}
 
-		/* check if index already exists */
 		if (index_already_exists(c->relid, c->attnum))
 		{
 			ereport(DEBUG1,
-					(errmsg("autoindex: skipping index on relid=%u attnum=%d -- already exists",
+					(errmsg("autoindex: skipping relid=%u attnum=%d -- already exists",
 							c->relid, c->attnum)));
+			/* still remove from tracking so we don't re-evaluate */
+			advisor_hash_remove(c->relid, c->attnum, c->usage_type);
 			continue;
 		}
 
-		/* create the index */
 		create_index_for_candidate(c->relid, c->attnum);
+
+		/*
+		 * Remove from the tracking table after creation so this entry does
+		 * not trigger again.  If the index is later dropped by the lifecycle
+		 * manager, the column will re-accumulate rent from scratch.
+		 */
+		advisor_hash_remove(c->relid, c->attnum, c->usage_type);
 	}
 
 	SPI_finish();
